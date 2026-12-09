@@ -110,6 +110,33 @@ fn a_line_within_the_limit_runs_even_when_filtering_makes_it_longer() {
     run(&mut s, 2, r#""bogus":1,"#);
 }
 
+/// Batches within the line limit also run without re-applying the limit to the re-serialised
+/// JSON, notification-only batches still yield no reply, and over-cap batches stay rejected whole.
+#[test]
+fn a_batch_within_the_limit_runs_even_when_filtering_makes_it_longer() {
+    let mut s = Server::new(Box::new(Headless::default()));
+    tool(&mut s, "new_document", json!({}));
+    let head = r#"[{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"execute","arguments":{"bogus":1,"command":"caret.docEnd","params":{"pad":[""#;
+    let tail = r#"",1e2,1e2,1e2,1e2,1e2,1e2]}}}}]"#;
+    let filler = "a".repeat(MAX_REQUEST_LINE - head.len() - tail.len());
+    let line = format!("{head}{filler}{tail}");
+    assert_eq!(line.len(), MAX_REQUEST_LINE);
+    let r: Value = serde_json::from_str(&s.handle_line(&line).expect("reply")).expect("json");
+    assert_eq!(r.as_array().map(Vec::len), Some(1), "{r}");
+    assert!(r[0]["result"].is_object(), "{r}");
+    assert_eq!(r[0]["result"]["isError"], false, "{r}");
+
+    let notif_batch = r#"[{"jsonrpc":"2.0","method":"tools/call","params":{"name":"type_text","arguments":{"text":"x","bogus":1}}}]"#;
+    assert!(s.handle_line(notif_batch).is_none());
+
+    let mut items = vec![json!({"jsonrpc": "2.0", "id": 0, "method": "tools/call", "params": {"name": "get_text", "arguments": {"bogus": 1}}})];
+    items.extend((1..1001).map(|i| json!({"jsonrpc": "2.0", "id": i, "method": "ping"})));
+    let over_cap = Value::Array(items).to_string();
+    let r: Value = serde_json::from_str(&s.handle_line(&over_cap).expect("reply")).expect("json");
+    assert_eq!(r["error"]["code"], -32600, "{r}");
+    assert_eq!(r["error"]["message"], "batch too large", "{r}");
+}
+
 /// The document's paragraphs as (text, in a list) from `inspect_document`.
 fn paragraphs(s: &mut Server) -> Vec<(String, bool)> {
     let doc = tool(s, "inspect_document", json!({}));

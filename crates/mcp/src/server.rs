@@ -30,6 +30,9 @@ pub const COMMANDS_URI: &str = "wordcraft://commands";
 /// Longest request line accepted on stdin.
 pub const MAX_REQUEST_LINE: usize = 1 << 20;
 
+/// Most messages in one JSON-RPC batch (matches `craft_mcp_server`, which keeps it private).
+const MAX_BATCH: usize = 1000;
+
 /// One bounded line read.
 #[cfg(test)]
 pub(crate) enum BoundedLine {
@@ -173,8 +176,17 @@ impl Server {
         // parse the same text, so a call it would accept is filtered rather than refused.
         match serde_json::from_str::<Value>(line.trim()) {
             Ok(mut msg) => {
-                // Only a message that loses an argument is re-serialised; every other line reaches
-                // the shared core as received, so the length it checks is the length that arrived.
+                // Empty and over-cap batches are rejected whole by the shared core without running
+                // any item; send the received line straight through so we neither bypass the cap
+                // nor re-serialise past MAX_REQUEST_LINE.
+                if let Value::Array(batch) = &msg
+                    && (batch.is_empty() || batch.len() > MAX_BATCH)
+                {
+                    return self.inner.handle_line(line);
+                }
+                // Only a message that loses an argument is dispatched directly; every other line
+                // reaches the shared core as received, so the length it checks is the length that
+                // arrived.
                 if drop_unknown_arguments(&mut msg) { self.dispatch(msg) } else { self.inner.handle_line(line) }
             }
             // Not JSON: the shared core's own parse error, unchanged.
@@ -188,12 +200,16 @@ impl Server {
         self.inner.handle(msg)
     }
 
-    /// Dispatch a message whose unknown arguments were dropped, replying in the shared core's own
-    /// format (`handle_line` is `handle` plus framing). A batch goes back through the core's line
-    /// handling, which alone knows its rules for an empty batch and one over its cap.
+    /// Dispatch a parsed message whose unknown arguments were dropped, without re-serialising it
+    /// back through `inner.handle_line` (which would re-apply the line-length limit to the
+    /// re-serialised JSON). Empty and over-cap batches are already routed to `inner.handle_line`
+    /// above.
     fn dispatch(&mut self, msg: Value) -> Option<String> {
         match msg {
-            batch @ Value::Array(_) => self.inner.handle_line(&batch.to_string()),
+            Value::Array(batch) => {
+                let replies: Vec<Value> = batch.into_iter().filter_map(|m| self.inner.handle(m)).collect();
+                (!replies.is_empty()).then(|| Value::Array(replies).to_string())
+            }
             msg => self.inner.handle(msg).map(|reply| reply.to_string()),
         }
     }
